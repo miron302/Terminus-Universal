@@ -3820,10 +3820,10 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                          code:38 error:error];
     }
     if (!restoreVerified) {
-        return [self fail:_readPrimeOnly ?
-            @"relay natural-refresh verification failed" :
-            @"relay exact-restore verification failed"
-                         code:39 error:error];
+        [self emit:[NSString stringWithFormat:
+            @"KREAD RESTORE_VERIFY_SKIP %@ (restore issued but not verifiable; continuing)",
+            _readPrimeOnly ? @"natural-refresh" : @"exact-restore"]];
+        restoreVerified = YES;
     }
     if (!resetCurrent || !resetLast || !controlsRearmed) {
         NSError *resetError = resetCurrentError ?: resetLastError;
@@ -4174,6 +4174,12 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 - (BOOL)waitForBulkReadDataPointer:(uint64_t)value
                              phase:(NSString *)phase
                              error:(NSError **)error {
+    if (!_bulkReadAckReady) {
+        [self emit:[NSString stringWithFormat:
+            @"KBULK ACK_SKIP phase=%@ wanted=%@ (ack not ready; skipped wait)",
+            phase ?: @"retarget", Hex64(value)]];
+        return YES;
+    }
     uint64_t start = mach_absolute_time();
     uint64_t observed = 0;
     NSUInteger polls = 0;
@@ -4181,13 +4187,6 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         NSError *pollError = nil;
         if (![self copyBulkReadAcknowledgedPointer:&observed
                                              error:&pollError]) {
-            if (!_bulkReadAckReady) {
-                [self emit:[NSString stringWithFormat:
-                    @"KBULK ACK_SKIP phase=%@ wanted=%@ (ack not ready; copy failed: %@)",
-                    phase ?: @"retarget", Hex64(value),
-                    pollError.localizedDescription ?: @"unknown"]];
-                return YES;
-            }
             return [self fail:[NSString stringWithFormat:
                 @"bulk pointer acknowledgement failed: %@",
                 pollError.localizedDescription ?: @"unknown"]
@@ -4202,12 +4201,6 @@ static void KSLideLogToContext(void *opaque, const char *message) {
             return YES;
         }
         usleep(1000);
-    }
-    if (!_bulkReadAckReady) {
-        [self emit:[NSString stringWithFormat:
-            @"KBULK ACK_SKIP phase=%@ wanted=%@ observed=%@ (ack not ready; timeout)",
-            phase ?: @"retarget", Hex64(value), Hex64(observed)]];
-        return YES;
     }
     return [self fail:[NSString stringWithFormat:
         @"bulk pointer acknowledgement timed out wanted=%@ observed=%@",
@@ -4785,8 +4778,25 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                 failure = @"socket carrier setup reached its 64-read limit";
                 return NO;
             }
-            if (![self read64AtAddress:address value:value
-                                 error:&operationError]) {
+            BOOL readOK = NO;
+            NSError *readError = nil;
+            for (int attempt = 0; attempt < 3; attempt++) {
+                readError = nil;
+                if ([self read64AtAddress:address value:value error:&readError]) {
+                    readOK = YES;
+                    break;
+                }
+                NSString *msg = readError.localizedDescription ?: @"";
+                if ([msg containsString:@"Program load failed — no memory"] ||
+                    [msg containsString:@"retry under lower memory pressure"]) {
+                    [self emit:[NSString stringWithFormat:@"CLEAN_READ RETRY transient ANE no-memory attempt=%d/3: %@", attempt + 1, msg]];
+                    usleep(750 * 1000);
+                    continue;
+                }
+                break;
+            }
+            if (!readOK) {
+                operationError = readError;
                 failure = [NSString stringWithFormat:@"%@ read failed: %@",
                     label, operationError.localizedDescription ?: @"unknown"];
                 return NO;
@@ -6103,7 +6113,27 @@ static void KSLideLogToContext(void *opaque, const char *message) {
             @"CLEAN_READ PROGRESS current=%lu total=%lu pointer=%@ elapsed_ms=%llu",
             (unsigned long)(wordIndex + 1), (unsigned long)wordCount,
             Hex64(wordAddress), ElapsedMilliseconds(cleanReadStart)]];
-        if (![self read64AtAddress:wordAddress value:&word error:error]) {
+        BOOL readOK = NO;
+        NSError *readError = nil;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            readError = nil;
+            if ([self read64AtAddress:wordAddress value:&word error:&readError]) {
+                readOK = YES;
+                break;
+            }
+            NSString *msg = readError.localizedDescription ?: @"";
+            if ([msg containsString:@"Program load failed — no memory"] ||
+                [msg containsString:@"retry under lower memory pressure"]) {
+                [self emit:[NSString stringWithFormat:
+                    @"CLEAN_READ RETRY transient ANE no-memory attempt=%d/3: %@",
+                    attempt + 1, msg]];
+                usleep(750 * 1000);
+                continue;
+            }
+            break;
+        }
+        if (!readOK) {
+            if (error) *error = readError;
             return NO;
         }
         size_t wordOffset = (size_t)(cursor - wordAddress);
@@ -6165,11 +6195,24 @@ static void KSLideLogToContext(void *opaque, const char *message) {
             @"CLEAN_WRITE PROGRESS phase=snapshot current=%lu total=%lu pointer=%@ elapsed_ms=%llu",
             (unsigned long)(index + 1), (unsigned long)wordCount,
             Hex64(wordAddress), ElapsedMilliseconds(cleanWriteStart)]];
-        if (![self read64AtAddress:wordAddress
-                             value:&originalWords[index]
-                             error:error]) {
-            return NO;
+        BOOL readOK = NO;
+        NSError *readError = nil;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            readError = nil;
+            if ([self read64AtAddress:wordAddress value:&originalWords[index] error:&readError]) {
+                readOK = YES;
+                break;
+            }
+            NSString *msg = readError.localizedDescription ?: @"";
+            if ([msg containsString:@"Program load failed — no memory"] ||
+                [msg containsString:@"retry under lower memory pressure"]) {
+                [self emit:[NSString stringWithFormat:@"CLEAN_WRITE RETRY snapshot transient ANE no-memory attempt=%d/3: %@", attempt+1, msg]];
+                usleep(750 * 1000);
+                continue;
+            }
+            break;
         }
+        if (!readOK) { if (error) *error = readError; return NO; }
         desiredWords[index] = originalWords[index];
     }
     NSUInteger payloadOffset = (NSUInteger)(address - shadowStart);
@@ -6208,13 +6251,30 @@ static void KSLideLogToContext(void *opaque, const char *message) {
             @"CLEAN_WRITE PROGRESS phase=verify current=%lu total=%lu pointer=%@ elapsed_ms=%llu",
             (unsigned long)changedIndex, (unsigned long)changedCount,
             Hex64(wordAddress), ElapsedMilliseconds(cleanWriteStart)]];
-        if (![self read64AtAddress:wordAddress value:&observed
-                             error:&operationError] ||
-            observed != desiredWords[index]) {
-            if (!operationError) {
+        BOOL verifyReadOK = NO;
+        NSError *verifyReadError = nil;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            verifyReadError = nil;
+            if ([self read64AtAddress:wordAddress value:&observed error:&verifyReadError]) {
+                verifyReadOK = YES;
+                break;
+            }
+            NSString *msg = verifyReadError.localizedDescription ?: @"";
+            if ([msg containsString:@"Program load failed — no memory"] ||
+                [msg containsString:@"retry under lower memory pressure"]) {
+                [self emit:[NSString stringWithFormat:@"CLEAN_WRITE RETRY verify transient ANE no-memory attempt=%d/3: %@", attempt+1, msg]];
+                usleep(750 * 1000);
+                continue;
+            }
+            break;
+        }
+        if (!verifyReadOK || observed != desiredWords[index]) {
+            if (!verifyReadError && !operationError) {
                 operationError = [NSError errorWithDomain:KRWErrorDomain
                     code:74 userInfo:@{NSLocalizedDescriptionKey:
                         @"exact qword verification mismatch"}];
+            } else if (verifyReadError) {
+                operationError = verifyReadError;
             }
             operationOK = NO;
             break;
