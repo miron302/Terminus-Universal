@@ -338,6 +338,39 @@ int krw_kreadbuf(uint64_t address, void *output, size_t size) {
                                    size:size error:&error] :
             [gContext cleanReadAtAddress:address output:output
                                     size:size error:&error];
+        if (!readOK && !bulkRoute) {
+            NSString *msg = error.localizedDescription ?: @"";
+            if ([msg containsString:@"Program load failed — no memory"] ||
+                [msg containsString:@"retry under lower memory pressure"]) {
+                [gContext recordAPIEvent:[NSString stringWithFormat:
+                    @"KRW_API kreadbuf FALLBACK attempting bulk-read after ANE no-memory addr=%@",
+                    Hex64(address)]];
+                NSError *bulkBeginErr = nil;
+                if ([gContext beginBulkReadSessionWithError:&bulkBeginErr]) {
+                    NSError *bulkReadErr = nil;
+                    readOK = [gContext bulkReadAtAddress:address output:output
+                                                    size:size error:&bulkReadErr];
+                    NSError *bulkEndErr = nil;
+                    [gContext endBulkReadSessionWithError:&bulkEndErr];
+                    if (readOK) {
+                        bulkRoute = YES;
+                        error = nil;
+                        [gContext recordAPIEvent:[NSString stringWithFormat:
+                            @"KRW_API kreadbuf FALLBACK bulk-read PASS addr=%@ size=0x%zx",
+                            Hex64(address), size]];
+                    } else {
+                        error = bulkReadErr ?: error;
+                        [gContext recordAPIEvent:[NSString stringWithFormat:
+                            @"KRW_API kreadbuf FALLBACK bulk-read FAIL addr=%@: %@",
+                            Hex64(address), error.localizedDescription ?: @"unknown"]];
+                    }
+                } else {
+                    [gContext recordAPIEvent:[NSString stringWithFormat:
+                        @"KRW_API kreadbuf FALLBACK bulk_session_begin FAIL: %@",
+                        bulkBeginErr.localizedDescription ?: @"unknown"]];
+                }
+            }
+        }
         if (!readOK) {
             return SetError(KRWStatusPrimitiveFailed,
                 [NSString stringWithFormat:@"kreadbuf %@ failed: %@",
